@@ -1,10 +1,10 @@
 {
-  "fetched_at": "2026-11-27T22:04:26.937958",
+  "fetched_at": "2026-11-28T20:58:51.514668",
   "county": "Bexar",
   "source": "Bexar County, TX -- Clerk Portal + Parcel API + BCAD",
   "date_range": {
-    "start": "2026-11-20",
-    "end": "2026-11-27"
+    "start": "2026-11-21",
+    "end": "2026-11-28"
   },
   "total": 703,
   "new_7d": 0,

@@ -2,7 +2,8 @@ name: Daily Scrape
 
 on:
   schedule:
-    - cron: "0 13 * * *"
+    - cron: "0 13 * * *"   # 7:00 AM Central - catches prior business day
+    - cron: "0 0 * * *"    # 6:00 PM Central - catches same-day filings
   workflow_dispatch:
 
 permissions:

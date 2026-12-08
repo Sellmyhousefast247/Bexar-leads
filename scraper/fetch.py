@@ -548,22 +548,16 @@ class ClerkScraper:
     def run(self) -> list:
         seen = set()
         all_records = []
-        profile_dir = os.getenv("PW_PROFILE_DIR", "").strip()
+        # Headed Chromium with its real identity: the portal's WAF blocks
+        # the HeadlessChrome user agent outright (probe-verified), while a
+        # plain headed browser passes. No UA spoofing, no persistent
+        # profile - a clean, honest client each run.
+        headed = os.getenv("SCRAPE_HEADED", "").strip() == "1"
         with sync_playwright() as pw:
-            ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                  "AppleWebKit/537.36 (KHTML, like Gecko) "
-                  "Chrome/124.0.0.0 Safari/537.36")
-            if profile_dir:
-                # Persistent profile keeps cookies across runs.
-                context = pw.chromium.launch_persistent_context(
-                    profile_dir, headless=True, user_agent=ua,
-                    viewport={"width": 1280, "height": 800})
-                browser = context
-            else:
-                browser = pw.chromium.launch(headless=True)
-                context = browser.new_context(
-                    user_agent=ua, viewport={"width": 1280, "height": 800})
-            page = context.pages[0] if getattr(context, "pages", None) else context.new_page()
+            browser = pw.chromium.launch(headless=not headed)
+            context = browser.new_context(
+                viewport={"width": 1280, "height": 800})
+            page = context.new_page()
             blocked = False
             try:
                 # The ONLY full page load of the session. Every search after

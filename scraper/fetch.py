@@ -375,13 +375,23 @@ class ClerkScraper:
                     pass
                 if "No Results Found" in body and "Suggestions:" in body:
                     return  # genuine empty page
+                if "you have been blocked" in body.lower():
+                    log.warning("  Cloudflare block [%s offset=%d]; backing off 90s "
+                                "(attempt %d/%d)", doc_code, offset, attempt,
+                                self._AMBIGUOUS_RETRIES)
+                    time.sleep(90)
+                    try:
+                        page.goto(self._build_url(doc_code, offset),
+                                  wait_until="networkidle", timeout=45000)
+                    except Exception:
+                        pass
+                    continue
                 if attempt < self._AMBIGUOUS_RETRIES:
                     log.warning("  ambiguous wait [%s offset=%d] attempt %d/%d; re-navigating",
                                 doc_code, offset, attempt, self._AMBIGUOUS_RETRIES)
                     try:
-                        page.goto("about:blank", wait_until="commit", timeout=5000)
                         page.goto(self._build_url(doc_code, offset),
-                                  wait_until="networkidle", timeout=30000)
+                                  wait_until="networkidle", timeout=45000)
                     except Exception:
                         pass
                     continue
@@ -399,17 +409,23 @@ class ClerkScraper:
     def run(self) -> list:
         seen = set()
         all_records = []
+        profile_dir = os.getenv("PW_PROFILE_DIR", "").strip()
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(headless=True)
-            context = browser.new_context(
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/124.0.0.0 Safari/537.36"
-                ),
-                viewport={"width": 1280, "height": 800},
-            )
-            page = context.new_page()
+            ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                  "AppleWebKit/537.36 (KHTML, like Gecko) "
+                  "Chrome/124.0.0.0 Safari/537.36")
+            if profile_dir:
+                # Persistent profile keeps cookies (incl. any Cloudflare
+                # clearance) across searches and across daily runs.
+                context = pw.chromium.launch_persistent_context(
+                    profile_dir, headless=True, user_agent=ua,
+                    viewport={"width": 1280, "height": 800})
+                browser = context
+            else:
+                browser = pw.chromium.launch(headless=True)
+                context = browser.new_context(
+                    user_agent=ua, viewport={"width": 1280, "height": 800})
+            page = context.pages[0] if getattr(context, "pages", None) else context.new_page()
             try:
                 page.goto(CLERK_BASE_URL, wait_until="domcontentloaded", timeout=30000)
                 log.info("Session warmed")
@@ -423,15 +439,8 @@ class ClerkScraper:
                 page_idx = 0
                 while page_idx < MAX_PAGES_PER_DOC_TYPE:
                     url = self._build_url(doc_code, offset)
-                    # Full document reset between fetches so the SPA can't
-                    # carry the previous doc-type's rendered rows across the
-                    # client-side route change.
                     try:
-                        page.goto("about:blank", wait_until="commit", timeout=5000)
-                    except Exception:
-                        pass
-                    try:
-                        page.goto(url, wait_until="networkidle", timeout=30000)
+                        page.goto(url, wait_until="networkidle", timeout=45000)
                     except Exception as exc:
                         log.warning("  page error [%s offset=%d]: %s", doc_code, offset, exc)
                         break
@@ -455,14 +464,20 @@ class ClerkScraper:
                         break
                     offset += PAGE_SIZE
                     page_idx += 1
-                    time.sleep(0.6)
+                    time.sleep(2.5)
                 log.info("  -> %d unique records for '%s'", doc_count, doc_code)
-                time.sleep(0.4)
+                # Human-ish pacing between doc-type searches: rapid-fire full
+                # page loads trip Cloudflare's rate limiting even from a
+                # residential IP (first search passes, the rest get blocked).
+                time.sleep(12 + random.random() * 10)
             try:
                 self.fc_index = self._scrape_fc_postings(page)
             except Exception as exc:
                 log.warning("FC posting index scrape failed: %s", exc)
-            browser.close()
+            try:
+                browser.close()
+            except Exception:
+                pass
         log.info("Clerk portal: %d unique records collected", len(all_records))
         return all_records
 

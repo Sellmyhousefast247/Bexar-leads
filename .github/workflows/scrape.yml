@@ -27,6 +27,7 @@ jobs:
         shell: powershell -ExecutionPolicy Bypass -Command ". '{0}'"
     env:
       PLAYWRIGHT_BROWSERS_PATH: C:\pw-browsers
+      PW_PROFILE_DIR: C:\pw-profile
     steps:
       - name: Ensure tool paths
         run: |

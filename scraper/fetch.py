@@ -336,7 +336,7 @@ class ClerkScraper:
         if (!window.__xcWait) { window.__xcWait = { lastCount: -1, since: 0 }; }
         const st = window.__xcWait;
         const now = Date.now();
-        const count = document.querySelectorAll('tbody tr[role="row"]').length;
+        const count = document.querySelectorAll('tbody tr').length;
         if (count > 0) {
           if (count === st.lastCount) {
             if (now - st.since >= 600) return true;
@@ -385,7 +385,15 @@ class ClerkScraper:
                     except Exception:
                         pass
                     continue
-                log.info("  no results (timeout) [%s offset=%d]", doc_code, offset)
+                try:
+                    snip = page.evaluate(
+                        "() => document.title + ' || ' + "
+                        "((document.body && document.body.innerText) || '')"
+                        ".replace(/\\s+/g,' ').slice(0, 300)")
+                except Exception:
+                    snip = "<unavailable>"
+                log.info("  no results (timeout) [%s offset=%d] page: %s",
+                         doc_code, offset, snip)
                 return
 
     def run(self) -> list:
@@ -482,9 +490,9 @@ class ClerkScraper:
             try:
                 state = page.evaluate(
                     """() => {
-                        const tr = document.querySelector('tbody tr[role="row"]');
+                        const tr = document.querySelector('tbody tr');
                         return {
-                            rows: document.querySelectorAll('tbody tr[role="row"]').length,
+                            rows: document.querySelectorAll('tbody tr').length,
                             first: tr ? ((tr.textContent.match(/\\d{9,12}/) || [''])[0]) : '',
                         };
                     }"""
@@ -567,7 +575,15 @@ class ClerkScraper:
         )
         state = self._fc_wait(page)
         if not state["rows"]:
-            log.warning("FC search rendered no rows (dept toggle clicked=%s)", clicked)
+            try:
+                snip = page.evaluate(
+                    "() => document.title + ' || ' + "
+                    "((document.body && document.body.innerText) || '')"
+                    ".replace(/\\s+/g,' ').slice(0, 300)")
+            except Exception:
+                snip = "<unavailable>"
+            log.warning("FC search rendered no rows (dept toggle clicked=%s) page: %s",
+                        clicked, snip)
             return {"by_docnum": by_docnum, "by_addr": by_addr}
 
         pages_done = 0

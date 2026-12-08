@@ -16,20 +16,24 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Runs on Curtis's own machine (self-hosted runner): the clerk portal's
+  # Cloudflare protection blocks GitHub-hosted datacenter IPs since Dec 2026,
+  # but serves residential connections normally.
   scrape:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    runs-on: [self-hosted, scraper]
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: C:\pw-browsers
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
       - name: Install
         run: |
-          pip install requests beautifulsoup4 lxml playwright
-          python -m playwright install --with-deps chromium
+          python -m pip install --quiet requests beautifulsoup4 lxml playwright
+          python -m playwright install chromium
 
       - name: Ensure v2 engine (one-time rebuild from v1 + pipeline patch)
         run: python scraper/apply_v2_patch.py

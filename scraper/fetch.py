@@ -407,6 +407,144 @@ class ClerkScraper:
                          doc_code, offset, snip)
                 return
 
+    # Raised when the portal serves a Cloudflare block page. Retrying
+    # while rate-limited only extends the block window, so the scrape
+    # aborts fast and the next scheduled run picks the backlog up
+    # (LOOKBACK_DAYS covers the gap).
+    class Blocked(Exception):
+        pass
+
+    _SET_INPUT_JS = """(pairs) => {
+        const set = (sel, v) => {
+            const i = document.querySelector(sel);
+            if (!i) return;
+            const d = Object.getOwnPropertyDescriptor(
+                window.HTMLInputElement.prototype, 'value').set;
+            d.call(i, v);
+            i.dispatchEvent(new Event('input', {bubbles: true}));
+            i.dispatchEvent(new Event('change', {bubbles: true}));
+        };
+        for (const [sel, v] of pairs) set(sel, v);
+    }"""
+
+    def _date_parts(self, doc_code: str) -> tuple:
+        start = self.probate_start if doc_code in PROBATE_CODES else self.default_start
+        return start.strftime("%m/%d/%Y"), self.default_end.strftime("%m/%d/%Y")
+
+    def _to_advanced_form(self, page) -> None:
+        """Return to /search/advanced, preferring client-side routes (no
+        fresh HTML request hits Cloudflare's edge rules)."""
+        if "/search/advanced" in page.url:
+            return
+        clicked = page.evaluate(
+            """() => {
+                const a = [...document.querySelectorAll('a,button')]
+                    .find(e => /edit search criteria/i.test(e.textContent));
+                if (a) { a.click(); return true; }
+                return false;
+            }""")
+        if clicked:
+            for _ in range(10):
+                time.sleep(1)
+                if "/search/advanced" in page.url:
+                    return
+        page.goto(f"{CLERK_BASE_URL}/search/advanced",
+                  wait_until="networkidle", timeout=45000)
+        time.sleep(2)
+
+    def _check_blocked(self, page) -> None:
+        try:
+            body = page.evaluate(
+                "() => (document.body && document.body.innerText) || ''")
+        except Exception:
+            return
+        if "you have been blocked" in body.lower():
+            raise self.Blocked(page.url)
+
+    def _form_search(self, page, doc_code: str) -> bool:
+        """On the advanced-search form: pick doc_code, set the recorded-date
+        range, submit. Returns False if the form never accepted the input."""
+        self._to_advanced_form(page)
+        self._check_blocked(page)
+        page.evaluate(
+            """() => {
+                const lr = [...document.querySelectorAll('button,span,div,label')]
+                    .find(e => e.textContent.trim() === 'Land Records'
+                               && e.children.length === 0);
+                if (lr) lr.click();
+                const c = [...document.querySelectorAll('button')]
+                    .find(b => b.textContent.trim() === 'Clear');
+                if (c) c.click();
+            }""")
+        time.sleep(1)
+        page.evaluate(self._SET_INPUT_JS, [["#docTypes", doc_code]])
+        time.sleep(1.5)
+        picked = page.evaluate(
+            """() => {
+                const o = document.querySelector("[id^='docTypes-item']");
+                if (!o) return '';
+                const t = o.textContent.trim();
+                o.click();
+                return t;
+            }""")
+        if not picked:
+            log.warning("  docTypes filter matched nothing for '%s'", doc_code)
+            return False
+        start, end = self._date_parts(doc_code)
+        for _ in range(3):
+            page.evaluate(self._SET_INPUT_JS,
+                          [["#recordedDateRange-start", start],
+                           ["#recordedDateRange-end", end]])
+            time.sleep(0.6)
+            vals = page.evaluate(
+                """() => [
+                    (document.querySelector('#recordedDateRange-start')||{}).value||'',
+                    (document.querySelector('#recordedDateRange-end')||{}).value||'',
+                ]""")
+            if vals == [start, end]:
+                break
+        else:
+            log.warning("  date range did not stick for '%s' (%s)", doc_code, vals)
+        page.evaluate(
+            """() => {
+                const b = [...document.querySelectorAll('button')]
+                    .find(x => x.textContent.trim() === 'Search');
+                if (b) b.click();
+            }""")
+        return True
+
+    def _rp_wait(self, page, prev_first: str, timeout_s: int = 45) -> dict:
+        """Wait for a submitted RP search to render. Terminal states: the
+        first row's doc number differs from the previous search's (new data),
+        or the full empty-results template (both markers, zero rows). The
+        loading shell shows 'No Results Found' alone, and the SPA re-renders
+        the PREVIOUS search's rows during transitions, so neither rows alone
+        nor that text alone is trusted."""
+        state = {"rows": 0, "first": ""}
+        for _ in range(timeout_s):
+            self._check_blocked(page)
+            try:
+                state = page.evaluate(
+                    """() => {
+                        const tr = document.querySelector('tbody tr');
+                        const body = (document.body && document.body.innerText) || '';
+                        return {
+                            rows: document.querySelectorAll('tbody tr').length,
+                            first: tr ? ((tr.textContent.match(/\\d{9,12}/) || [''])[0]) : '',
+                            empty: body.includes('No Results Found')
+                                   && body.includes('Suggestions:'),
+                        };
+                    }""")
+            except Exception:
+                state = {"rows": 0, "first": "", "empty": False}
+            if state["rows"] and state["first"] and state["first"] != prev_first:
+                break
+            if state.get("empty") and not state["rows"]:
+                break
+            time.sleep(1)
+        time.sleep(1.5)  # let the full page of rows settle
+        return state
+
     def run(self) -> list:
         seen = set()
         all_records = []
@@ -416,8 +554,7 @@ class ClerkScraper:
                   "AppleWebKit/537.36 (KHTML, like Gecko) "
                   "Chrome/124.0.0.0 Safari/537.36")
             if profile_dir:
-                # Persistent profile keeps cookies (incl. any Cloudflare
-                # clearance) across searches and across daily runs.
+                # Persistent profile keeps cookies across runs.
                 context = pw.chromium.launch_persistent_context(
                     profile_dir, headless=True, user_agent=ua,
                     viewport={"width": 1280, "height": 800})
@@ -427,59 +564,75 @@ class ClerkScraper:
                 context = browser.new_context(
                     user_agent=ua, viewport={"width": 1280, "height": 800})
             page = context.pages[0] if getattr(context, "pages", None) else context.new_page()
+            blocked = False
             try:
-                page.goto(CLERK_BASE_URL, wait_until="domcontentloaded", timeout=30000)
-                log.info("Session warmed")
-            except Exception as exc:
-                log.warning("Warmup failed: %s", exc)
+                # The ONLY full page load of the session. Every search after
+                # this is driven through the SPA's own form + client router,
+                # the way a person uses the site.
+                page.goto(f"{CLERK_BASE_URL}/search/advanced",
+                          wait_until="networkidle", timeout=45000)
+                time.sleep(2.5)
+                self._check_blocked(page)
+                log.info("Advanced-search form loaded (single page session)")
 
-            for doc_code, cat, cat_label in DOC_TYPES:
-                log.info("Searching docType '%s' [%s]", doc_code, cat)
-                doc_count = 0
-                offset = 0
-                page_idx = 0
-                while page_idx < MAX_PAGES_PER_DOC_TYPE:
-                    url = self._build_url(doc_code, offset)
-                    try:
-                        page.goto(url, wait_until="networkidle", timeout=45000)
-                    except Exception as exc:
-                        log.warning("  page error [%s offset=%d]: %s", doc_code, offset, exc)
-                        break
-                    self._await_ready(page, doc_code, offset)
-                    html = page.content()
-                    recs = self._parse_html(html, cat, cat_label)
-                    if not recs:
-                        break
-                    new_in_page = 0
-                    for r in recs:
-                        key = r.doc_num or f"{r.owner}|{r.filed}|{r.doc_type}"
-                        if key and key not in seen:
-                            seen.add(key)
-                            all_records.append(r)
-                            doc_count += 1
-                            new_in_page += 1
-                    # A partial page (< PAGE_SIZE rows) is necessarily the
-                    # last page — stop rather than fetch an out-of-range
-                    # offset that costs a full wait timeout.
-                    if len(recs) < PAGE_SIZE:
-                        break
-                    offset += PAGE_SIZE
-                    page_idx += 1
-                    time.sleep(2.5)
-                log.info("  -> %d unique records for '%s'", doc_count, doc_code)
-                # Human-ish pacing between doc-type searches: rapid-fire full
-                # page loads trip Cloudflare's rate limiting even from a
-                # residential IP (first search passes, the rest get blocked).
-                time.sleep(12 + random.random() * 10)
-            try:
+                prev_first = ""
+                for doc_code, cat, cat_label in DOC_TYPES:
+                    log.info("Searching docType '%s' [%s]", doc_code, cat)
+                    doc_count = 0
+                    if not self._form_search(page, doc_code):
+                        continue
+                    state = self._rp_wait(page, prev_first)
+                    if "docTypes=" not in page.url:
+                        log.warning("  search did not execute for '%s' (url: %s)",
+                                    doc_code, page.url[:120])
+                        continue
+                    pages_done = 0
+                    while state["rows"] and pages_done < MAX_PAGES_PER_DOC_TYPE:
+                        recs = self._parse_html(page.content(), cat, cat_label)
+                        for r in recs:
+                            key = r.doc_num or f"{r.owner}|{r.filed}|{r.doc_type}"
+                            if key and key not in seen:
+                                seen.add(key)
+                                all_records.append(r)
+                                doc_count += 1
+                        if recs:
+                            prev_first = recs[0].doc_num or prev_first
+                        if len(recs) < PAGE_SIZE:
+                            break
+                        advanced = page.evaluate(
+                            """() => {
+                                const n = [...document.querySelectorAll('button,a')]
+                                    .find(b => /next page/i.test(
+                                        b.getAttribute('aria-label') || ''));
+                                if (!n || n.disabled) return false;
+                                n.click();
+                                return true;
+                            }""")
+                        if not advanced:
+                            break
+                        pages_done += 1
+                        time.sleep(2.5)
+                        state = self._rp_wait(page, prev_first)
+                    log.info("  -> %d unique records for '%s'", doc_count, doc_code)
+                    # Human-ish pacing between searches.
+                    time.sleep(8 + random.random() * 7)
+
                 self.fc_index = self._scrape_fc_postings(page)
+            except self.Blocked:
+                blocked = True
+                log.warning("Cloudflare block hit - aborting clerk scrape early "
+                            "(no retries while rate-limited; next scheduled run "
+                            "will catch up)")
             except Exception as exc:
-                log.warning("FC posting index scrape failed: %s", exc)
+                log.warning("Clerk scrape error: %s", exc)
             try:
                 browser.close()
             except Exception:
                 pass
-        log.info("Clerk portal: %d unique records collected", len(all_records))
+        if blocked:
+            log.warning("Clerk portal: BLOCKED after %d records", len(all_records))
+        else:
+            log.info("Clerk portal: %d unique records collected", len(all_records))
         return all_records
 
     # ── Foreclosures (FC) department posting index ──────────────────────────
@@ -559,8 +712,16 @@ class ClerkScraper:
         end = self.default_end.strftime("%m/%d/%Y")
         log.info("Scraping FC posting index %s - %s via advanced-search UI...", start, end)
 
-        page.goto(f"{CLERK_BASE_URL}/search/advanced", wait_until="networkidle", timeout=30000)
-        time.sleep(2.5)
+        self._to_advanced_form(page)
+        self._check_blocked(page)
+        time.sleep(1.5)
+        page.evaluate(
+            """() => {
+                const c = [...document.querySelectorAll('button')]
+                    .find(b => b.textContent.trim() === 'Clear');
+                if (c) c.click();
+            }""")
+        time.sleep(1)
         clicked = page.evaluate(
             """() => {
                 const el = [...document.querySelectorAll('span,button,a,div,label')]

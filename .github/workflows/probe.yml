@@ -1,0 +1,19 @@
+name: Portal Probe
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: [self-hosted, scraper]
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: powershell -ExecutionPolicy Bypass -Command ". '{0}'"
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: C:\pw-browsers
+    steps:
+      - name: Ensure tool paths
+        run: |
+          if (Test-Path "C:\Program Files\Git\cmd") { Add-Content $env:GITHUB_PATH "C:\Program Files\Git\cmd" }
+          if (Test-Path "C:\Program Files\Python312") { Add-Content $env:GITHUB_PATH "C:\Program Files\Python312" }
+      - uses: actions/checkout@v4
+      - name: Probe
+        run: python scraper/probe.py

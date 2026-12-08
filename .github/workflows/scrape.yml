@@ -24,10 +24,16 @@ jobs:
     timeout-minutes: 60
     defaults:
       run:
-        shell: bash
+        shell: powershell
     env:
       PLAYWRIGHT_BROWSERS_PATH: C:\pw-browsers
     steps:
+      - name: Ensure tool paths
+        run: |
+          foreach ($p in @('C:\Program Files\Git\cmd', 'C:\Program Files\Python312')) {
+            if (Test-Path $p) { Add-Content -Path $env:GITHUB_PATH -Value $p }
+          }
+
       - uses: actions/checkout@v4
 
       - name: Install
@@ -48,7 +54,11 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add -A
-          git diff --cached --quiet || git commit -m "leads $(date -u '+%Y-%m-%d')"
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            $d = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+            git commit -m "leads $d"
+          }
           git pull --rebase origin main
           git push
 

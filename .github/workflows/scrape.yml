@@ -24,7 +24,7 @@ jobs:
     timeout-minutes: 60
     defaults:
       run:
-        shell: powershell
+        shell: powershell -ExecutionPolicy Bypass -Command ". '{0}'"
     env:
       PLAYWRIGHT_BROWSERS_PATH: C:\pw-browsers
     steps:
